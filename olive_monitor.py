@@ -1,6 +1,6 @@
 """
 올리브영 재고 / 랭킹 모니터 → 슬랙 알림
-MODE=stock : 상품별 재고(옵션별 품절) 체크
+MODE=stock : 상품별 재고(옵션별 품절, 예약판매) 체크
 MODE=rank  : 랭킹 페이지에서 상품 순위 체크
 
 환경변수
@@ -12,6 +12,7 @@ MODE=rank  : 랭킹 페이지에서 상품 순위 체크
   NOTIFY_NO_CHANGE   (선택) 0이면 '변경점 없음' 알림을 보내지 않음 (기본 1)
   SUMMARY_FILE       (선택) 재고 모드에서 지정하면 '변경점 없음'은 보내지 않고 이 파일에 결과를 기록
                             (여러 묶음을 합쳐 한 번에 보내는 통합 job 용)
+  DEBUG_TEXT         (선택) 1이면 옵션 화면에서 읽은 글자를 로그에 출력
 """
 import json
 import os
@@ -32,6 +33,7 @@ GOODS = list(dict.fromkeys(g.strip() for g in RAW_GOODS.split(",") if g.strip())
 ALWAYS = os.environ.get("ALWAYS_NOTIFY") == "1"
 NOTIFY_NO_CHANGE = os.environ.get("NOTIFY_NO_CHANGE", "1") != "0"
 SUMMARY_FILE = os.environ.get("SUMMARY_FILE", "").strip()
+DEBUG_TEXT = os.environ.get("DEBUG_TEXT") == "1"
 
 DEFAULT_RANK = "전체|https://www.oliveyoung.co.kr/store/main/getBestList.do"
 MAIN_URL = "https://www.oliveyoung.co.kr/store/main/main.do"
@@ -55,6 +57,17 @@ KST = timezone(timedelta(hours=9))
 T0 = time.time()
 PRICE_RE = re.compile(r"\d[\d,]*\s*원")
 NOISE_RE = re.compile(r"^(예약|일시품절|품절|재입고|오늘드림|옵션을 선택|배송|구매수량|총\s)|배송시작|^\d+\s*%|^\(")
+
+# 옵션 이름/설명 어디든 있으면 예약판매로 보는 표현
+PREORDER_RE = re.compile(r"예약\s*(판매|구매|주문|배송|상품)|[\[(]\s*예약\s*[\])]|^예약$|배송\s*시작|순차\s*(배송|발송)")
+# 한 줄 전체가 예약 표시인 경우 (옵션 이름으로 잘못 읽지 않기 위함)
+PREORDER_BADGE_RE = re.compile(r"^[\[(]?\s*예약\s*(판매|구매|주문)?\s*[\])]?$|^\d{1,2}\s*(/|월).*순차\s*(배송|발송)")
+# 옵션 없는 상품의 본문에서 찾는 표현 (오탐을 줄이려고 더 엄격하게)
+PAGE_PREORDER_RE = re.compile(
+    r"^[\[(]?\s*예약\s*(판매|구매|주문)(\s*상품)?\s*[\])]?$"
+    r"|^.{0,20}\d{1,2}\s*(/|월)\s*\d{1,2}.{0,20}(배송\s*시작|순차\s*(배송|발송)).{0,10}$"
+)
+PREORDER_BUTTONS = ("예약구매", "예약 구매", "예약주문", "예약 주문", "예약판매")
 
 
 def log(msg):
@@ -293,7 +306,9 @@ def get_name(page):
 
 
 def parse_options(text):
-    """옵션 패널의 글자에서 {옵션이름: 품절여부} 를 뽑는다."""
+    """옵션 패널의 글자에서 {옵션이름: (품절여부, 예약여부)} 를 뽑는다."""
+    if DEBUG_TEXT:
+        log(f"[옵션 글자] {text[:1500]!r}")
     marker = "옵션을 선택해"
     if marker in text:
         rest = text.split(marker, 1)[1]
@@ -305,7 +320,7 @@ def parse_options(text):
         line = raw.strip()
         if not line:
             continue
-        if PRICE_RE.search(line) or NOISE_RE.search(line):
+        if PRICE_RE.search(line) or NOISE_RE.search(line) or PREORDER_BADGE_RE.search(line):
             if cur is not None:
                 cur["lines"].append(line)
         else:
@@ -317,12 +332,14 @@ def parse_options(text):
         joined = " ".join(r["lines"])
         if not PRICE_RE.search(joined):
             continue
-        options[r["name"]] = ("품절" in joined) or ("재입고" in joined)
+        soldout = ("품절" in joined) or ("재입고" in joined)
+        preorder = any(PREORDER_RE.search(x) for x in [r["name"], *r["lines"]])
+        options[r["name"]] = (soldout, preorder)
     return options
 
 
 def read_options(page):
-    """옵션 상품이면 ({옵션: 품절여부}, 디버그글자), 옵션 없는 상품이면 None."""
+    """옵션 상품이면 ({옵션: (품절, 예약)}, 디버그글자), 옵션 없는 상품이면 None."""
     loc = page.get_by_text("옵션을 선택해")
     header = None
     for i in range(min(loc.count(), 5)):
@@ -360,31 +377,71 @@ class NoStockInfo(Exception):
 def get_stock(page, goods_no):
     open_page(page, detail_url(goods_no))
     name = get_name(page)
+    name_preorder = bool(PREORDER_RE.search(name))
     res = read_options(page)
 
     if res is None:
         btns = [t.strip() for t in page.locator("button").all_inner_texts()]
-        if any(("바로구매" in t or "구매하기" in t) for t in btns):
-            return {"name": name, "soldout": False, "options": {}}
-        if any("품절" in t for t in btns):
-            return {"name": name, "soldout": True, "options": {}}
-        raise NoStockInfo("재고 상태를 판단할 수 없음 (구매 버튼을 못 찾음)")
+        pre_button = any(k in t for t in btns for k in PREORDER_BUTTONS)
+        can_buy = pre_button or any(("바로구매" in t or "구매하기" in t) for t in btns)
+        if can_buy:
+            soldout = False
+        elif any("품절" in t for t in btns):
+            soldout = True
+        else:
+            raise NoStockInfo("재고 상태를 판단할 수 없음 (구매 버튼을 못 찾음)")
+        body_lines = [x.strip() for x in page.inner_text("body").splitlines()]
+        hits = [x for x in body_lines if PAGE_PREORDER_RE.search(x)]
+        if hits:
+            log(f"{goods_no} 예약 표시 발견: {hits[:3]}")
+        preorder = name_preorder or pre_button or bool(hits)
+        return {"name": name, "soldout": soldout, "options": {}, "preorder": preorder, "preorder_options": []}
 
-    options, debug = res
-    if not options:
+    parsed, debug = res
+    if not parsed:
         raise RuntimeError(f"옵션 목록을 읽지 못함: {debug!r}")
-    return {"name": name, "soldout": all(options.values()), "options": options}
+    options = {n: so for n, (so, _) in parsed.items()}
+    pre_opts = [n for n, (_, pre) in parsed.items() if pre]
+    return {"name": name, "soldout": all(options.values()), "options": options,
+            "preorder": name_preorder or bool(pre_opts), "preorder_options": pre_opts}
 
 
-def stock_label(so):
-    return "확인 못함" if so is None else ("🔴 품절" if so else "🟢 판매중")
+def stock_label(so, preorder=False):
+    if so is None:
+        return "확인 못함"
+    label = "🔴 품절" if so else "🟢 판매중"
+    if preorder:
+        label += " · 📅 예약판매중"
+    return label
+
+
+def is_all_preorder(item):
+    """상품 전체를 예약판매로 표시할지 (살 수 있는 옵션, 전부 품절이면 모든 옵션이 예약일 때)"""
+    if not item.get("preorder"):
+        return False
+    pre = item.get("preorder_options") or []
+    if not pre:
+        return True
+    options = item.get("options") or {}
+    targets = [n for n, so in options.items() if not so] or list(options)
+    return all(n in pre for n in targets)
+
+
+def item_label(item):
+    return stock_label(item.get("soldout"), is_all_preorder(item))
 
 
 def describe_stock(s, g):
     if s["options"]:
-        desc = ", ".join(f"{n}({'품절' if v else '판매중'})" for n, v in s["options"].items())
-        return f"{s['name']} ({g}) 옵션 {len(s['options'])}개: {desc}"
-    return f"{s['name']} ({g}) {'품절' if s['soldout'] else '판매중'} (옵션 없음)"
+        parts = []
+        for n, v in s["options"].items():
+            state = "품절" if v else "판매중"
+            if n in s["preorder_options"]:
+                state += "/예약"
+            parts.append(f"{n}({state})")
+        pre = " [예약판매]" if s["preorder"] else ""
+        return f"{s['name']} ({g}){pre} 옵션 {len(s['options'])}개: {', '.join(parts)}"
+    return f"{s['name']} ({g}) {item_label(s)} (옵션 없음)"
 
 
 def get_stock_with_429_retry(page, g, label):
@@ -456,20 +513,25 @@ def run_stock(page, prev):
     now_items, now_errors, blocks = {}, {}, []
     changed_cnt = 0
 
+    def snapshot(it):
+        return (it.get("soldout"), it.get("options", {}),
+                it.get("preorder", False), sorted(it.get("preorder_options", [])))
+
     for g in GOODS:
         old = old_items.get(g, {})
         if g in stock:
             s = stock[g]
-            cur = {"name": s["name"] or old.get("name", ""), "soldout": s["soldout"], "options": s["options"]}
+            cur = {**s, "name": s["name"] or old.get("name", "")}
         else:
-            cur = {"name": old.get("name", ""), "soldout": old.get("soldout"), "options": old.get("options", {})}
+            cur = {"name": old.get("name", ""), "soldout": old.get("soldout"), "options": old.get("options", {}),
+                   "preorder": old.get("preorder", False), "preorder_options": old.get("preorder_options", [])}
             if g in fails:
                 now_errors[g] = fails[g]
             elif g in prev_errors:
                 now_errors[g] = prev_errors[g]
         now_items[g] = cur
 
-        changed = (old.get("soldout"), old.get("options", {})) != (cur["soldout"], cur["options"])
+        changed = snapshot(old) != snapshot(cur)
         if changed and g in stock:
             changed_cnt += 1
         if not (changed or ALWAYS) or g not in stock:
@@ -480,16 +542,23 @@ def run_stock(page, prev):
         opts = cur["options"] or {}
         if opts:
             sold = sum(1 for v in opts.values() if v)
-            lines.append(f"  · 재고: 옵션 {len(opts)}개 중 {sold}개 품절 ({stock_label(cur['soldout'])})")
+            pre_opts = cur["preorder_options"]
+            pre_note = f", 예약판매 {len(pre_opts)}개" if pre_opts else ""
+            lines.append(f"  · 재고: 옵션 {len(opts)}개 중 {sold}개 품절{pre_note} ({item_label(cur)})")
             old_opts = old.get("options") or {}
+            old_pre = old.get("preorder_options") or []
             for oname, v in opts.items():
+                pre = oname in pre_opts
                 mark = ""
-                if oname in old_opts and old_opts[oname] != v:
-                    mark = f" ← 변화 (이전: {'품절' if old_opts[oname] else '판매중'})"
-                lines.append(f"      - {oname}: {stock_label(v)}{mark}")
+                if oname in old_opts:
+                    was_so, was_pre = old_opts[oname], oname in old_pre
+                    if (was_so, was_pre) != (v, pre):
+                        before = ("품절" if was_so else "판매중") + ("/예약" if was_pre else "")
+                        mark = f" ← 변화 (이전: {before})"
+                lines.append(f"      - {oname}: {stock_label(v, pre)}{mark}")
         else:
-            prev_label = f" (이전: {stock_label(old.get('soldout'))})" if changed and g in old_items else ""
-            lines.append(f"  · 재고: {stock_label(cur['soldout'])}{prev_label}")
+            prev_label = f" (이전: {item_label(old)})" if changed and g in old_items else ""
+            lines.append(f"  · 재고: {item_label(cur)}{prev_label}")
         lines.append(f"  {detail_url(g)}")
         blocks.append("\n".join(lines))
 
@@ -516,8 +585,12 @@ def run_stock(page, prev):
                 continue
             it = now_items[g]
             opts = it["options"] or {}
-            extra = f" (옵션 {len(opts)}개 중 {sum(opts.values())}개 품절)" if opts else ""
-            summary_lines.append(f"· {it['name'] or g}: {stock_label(it['soldout'])}{extra}")
+            extra = ""
+            if opts:
+                pre_cnt = len(it["preorder_options"])
+                pre_note = f", 예약판매 {pre_cnt}개" if pre_cnt else ""
+                extra = f" (옵션 {len(opts)}개 중 {sum(opts.values())}개 품절{pre_note})"
+            summary_lines.append(f"· {it['name'] or g}: {item_label(it)}{extra}")
 
     if SUMMARY_FILE:
         Path(SUMMARY_FILE).write_text(json.dumps(
